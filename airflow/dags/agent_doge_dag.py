@@ -11,7 +11,7 @@ dag = create_trading_dag(
     agent_id='agent_doge',
     asset='DOGE/USD',
     interval_minutes=60,
-    schedule='0 */60 * * *',
+    schedule='0 * * * *',  # Every hour at minute 0
     tags=['trading', 'doge', 'crypto', 'meme', 'sentiment_momentum', 'algorithmic'],
     is_crypto=True
 )
