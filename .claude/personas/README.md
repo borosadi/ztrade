@@ -2,359 +2,136 @@
 
 ## Problem Statement
 
-The Ztrade codebase has grown to a size where providing complete project context for every development task is inefficient and exceeds AI model token limits. A monolithic context file forces the AI to process extensive, irrelevant information (e.g., agent personalities when working on database schema), resulting in:
-
-- Wasted tokens
-- Slower development cycles
-- Rapid consumption of usage quotas
-- Reduced focus and accuracy
-
-## Solution: Role-Based Context Modularization
-
-We've split the project context into **4 specialized personas**, each containing only the information needed for that specific role. When initiating a development session, provide the AI with **only the relevant persona file** to:
-
-- ✅ Dramatically reduce prompt size (80-90% reduction)
-- ✅ Focus AI on the task at hand
-- ✅ Enable faster, more numerous interactions
-- ✅ Improve response quality and relevance
+The full `CLAUDE.md` context (~15K tokens) exceeds practical limits for focused development. Role-based personas provide targeted context (67% token reduction), enabling 4x more interactions per session.
 
 ---
 
-## The Four Personas
+## Quick Selector
 
-### 1. [Core Platform Engineer](core-platform-engineer.md)
+| Your Task | Use This Persona |
+|-----------|------------------|
+| Airflow DAGs / Database / Docker / Infrastructure | [Airflow Platform Engineer](airflow-platform-engineer.md) |
+| Agents / Strategies / Sentiment / Technical Analysis | [Agent Specialist](agent-specialist.md) |
+| Backtesting / Risk / Data Analysis / Performance | [Risk & Data Analyst](risk-data-analyst.md) |
+| Cross-cutting concerns or initial orientation | Full [CLAUDE.md](../../CLAUDE.md) |
 
-**"The Backend Infrastructure Specialist"**
-
-**Use when working on**:
-- CLI commands implementation
-- Database operations and migrations
-- Celery task orchestration
-- Docker and containerization
-- CI/CD pipelines
-- Broker API integration
-- Core application logic
-- Configuration management
-
-**Examples**:
-- "Add a new CLI command for portfolio rebalancing"
-- "Fix database connection pooling issue"
-- "Optimize Celery worker performance"
-- "Update Docker Compose for new service"
-- "Implement retry logic in broker API calls"
-
-**Focus Areas**: `cli/`, `db/`, `config/`, `celery_app.py`, `docker-compose.yml`
-
-**Excluded**: Agent strategies, dashboard UI, backtesting internals
+**3 Personas** (down from 4):
+- ✅ **Airflow Platform Engineer** - DAGs, database, infrastructure
+- ✅ **Agent Specialist** - Agents, strategies, sentiment/TA
+- ✅ **Risk & Data Analyst** - Backtesting, risk, performance
+- ❌ Dashboard Developer (archived - dashboard no longer active)
 
 ---
 
-### 2. [Agent Specialist](agent-specialist.md)
+## Common Reference
 
-**"The Quantitative Strategist"**
+### System Overview
 
-**Use when working on**:
-- Creating new trading agents
-- Tuning agent personalities and strategies
-- Improving sentiment analysis
-- Enhancing technical indicators
-- Analyzing agent performance
-- Adjusting trading parameters
-- Investigating decision-making logic
+- **Tech Stack**: Python 3.10+, Apache Airflow 2.7+, SQLite, Alpaca API, Docker
+- **Orchestration**: Airflow DAGs using `trading_dag_factory` pattern
+- **Agents**: 13 trading agents (7 stocks + 6 crypto)
+  - **Stocks (market hours)**: TSLA (5m), IWM, PLTR, ROKU, NET, SNAP, DDOG (all 15m)
+  - **Crypto (24/7)**: BTC, ETH, SOL, DOGE, SHIB, XRP (all 1h)
+- **Strategy**: Sentiment-momentum (60% sentiment + 40% technical)
+- **Database**: SQLite with market_bars, sentiment_history, backtest_runs, decision_history tables
 
-**Examples**:
-- "Create a new ETH/USD crypto agent"
-- "Improve FinBERT sentiment accuracy for tech stocks"
-- "Add MACD indicator to technical analysis"
-- "Analyze why agent_iwm is underperforming"
-- "Tune TSLA agent's confidence threshold"
+### Risk Rules (Non-Negotiable)
 
-**Focus Areas**: `agents/`, `cli/utils/sentiment_*.py`, `cli/utils/technical_analyzer.py`
+- **RULE_001**: No agent >10% of total capital
+- **RULE_002**: Daily loss limit triggers halt
+- **RULE_003**: All trades must have stop losses
+- **RULE_004**: Max 3 correlated positions (correlation >0.7)
+- **RULE_005**: Position size ≤5% of capital
+- **RULE_006**: ≤80% capital deployed
+- **RULE_007**: All decisions logged and auditable
+- **RULE_008**: Manual override always available
 
-**Excluded**: Docker config, dashboard UI, database migrations
-
----
-
-### 3. [Dashboard Developer](dashboard-developer.md)
-
-**"The Frontend Engineer"**
-
-**Use when working on**:
-- Adding dashboard features
-- Creating charts and visualizations
-- Improving layout and UX
-- Fixing UI bugs
-- Connecting to new data sources
-- Performance optimization
-- Adding metrics displays
-
-**Examples**:
-- "Add a candlestick chart for agent positions"
-- "Create a sentiment heatmap visualization"
-- "Fix slow dashboard loading times"
-- "Add agent performance comparison table"
-- "Improve mobile responsiveness"
-
-**Focus Areas**: `dashboard.py`, `run_dashboard.sh`
-
-**Excluded**: Agent logic, Celery tasks, risk management, backtesting engine
+See [CLAUDE.md Risk Rules](../../CLAUDE.md#risk-management-rules-non-negotiable) for full details.
 
 ---
 
-### 4. [Risk & Data Analyst](risk-data-analyst.md)
-
-**"The Performance and Risk Specialist"**
-
-**Use when working on**:
-- Running and analyzing backtests
-- Improving backtesting engine
-- Adjusting risk limits
-- Building performance reports
-- Managing historical data
-- Strategy optimization
-- Walk-forward testing
-- Monte Carlo simulations
-
-**Examples**:
-- "Backtest the new IWM agent on 60 days of data"
-- "Analyze why AAPL backtests show extreme variance"
-- "Implement walk-forward parameter optimization"
-- "Update risk limits for crypto volatility"
-- "Backfill 90 days of BTC historical data"
-
-**Focus Areas**: `cli/commands/backtest.py`, `cli/utils/backtesting_engine.py`, `config/risk_limits.yaml`, `oversight/`
-
-**Excluded**: Agent personalities, dashboard UI, Docker setup
-
----
-
-## How to Choose the Right Persona
-
-### Decision Tree
+## Decision Tree
 
 ```
-START: What is the primary task?
+What is the primary task?
 
-├─ Working on UI/visualization?
-│  └─→ Dashboard Developer
+├─ Airflow DAGs, database, Docker, data backfill?
+│  └─→ Airflow Platform Engineer
 
-├─ Working on trading strategy or agent behavior?
+├─ Trading agents, strategies, sentiment, TA?
 │  └─→ Agent Specialist
 
-├─ Working on backtesting, risk, or data analysis?
+├─ Backtesting, risk analysis, data collection, performance?
 │  └─→ Risk & Data Analyst
 
-└─ Working on infrastructure, CLI, DB, or orchestration?
-   └─→ Core Platform Engineer
+└─ Cross-cutting architecture, strategic decisions, onboarding?
+   └─→ Full CLAUDE.md
 ```
 
 ---
 
-### By File/Directory
-
-**If editing files in**:
+## File/Directory Mapping
 
 | Directory/File | Persona |
 |----------------|---------|
-| `cli/commands/` | Core Platform Engineer |
-| `cli/utils/broker.py`, `database.py`, `config.py`, `logger.py` | Core Platform Engineer |
-| `cli/utils/sentiment_*.py`, `technical_analyzer.py`, `finbert_analyzer.py` | Agent Specialist |
-| `cli/commands/backtest.py`, `cli/utils/backtesting_engine.py` | Risk & Data Analyst |
-| `agents/*/` | Agent Specialist |
-| `dashboard.py` | Dashboard Developer |
-| `db/migrations/`, `db/migrate.py` | Core Platform Engineer |
-| `db/backfill_historical_data.py` | Risk & Data Analyst |
-| `config/company.yaml`, `broker.yaml` | Core Platform Engineer |
-| `config/risk_limits.yaml` | Risk & Data Analyst |
-| `oversight/` | Risk & Data Analyst |
-| `celery_app.py`, `docker-compose.yml`, `Dockerfile` | Core Platform Engineer |
-
----
-
-### By Task Type
-
-| Task | Persona |
-|------|---------|
-| Fix a bug in `ztrade agent run` command | Core Platform Engineer |
-| Create new ETH agent | Agent Specialist |
-| Add sentiment heatmap to dashboard | Dashboard Developer |
-| Analyze backtest results | Risk & Data Analyst |
-| Implement database connection pooling | Core Platform Engineer |
-| Tune RSI thresholds for TSLA | Agent Specialist |
-| Fix slow dashboard rendering | Dashboard Developer |
-| Run walk-forward optimization | Risk & Data Analyst |
-| Add new Celery task | Core Platform Engineer |
-| Improve FinBERT accuracy | Agent Specialist |
-| Create portfolio correlation chart | Dashboard Developer |
-| Backfill historical crypto data | Risk & Data Analyst |
-
----
-
-## Example Usage Sessions
-
-### Example 1: CLI Bug Fix
-
-**Task**: Fix the `ztrade agent list` command showing incorrect status
-
-**Persona**: Core Platform Engineer
-
-**Why**: Working on CLI command logic, not agent strategies or UI
-
-**Context to provide**: `.claude/personas/core-platform-engineer.md`
-
----
-
-### Example 2: New Trading Agent
-
-**Task**: Create a new agent for ETH/USD with 2-hour bars
-
-**Persona**: Agent Specialist
-
-**Why**: Creating agent configuration, personality, and strategy
-
-**Context to provide**: `.claude/personas/agent-specialist.md`
-
----
-
-### Example 3: Dashboard Enhancement
-
-**Task**: Add a candlestick chart for recent trades
-
-**Persona**: Dashboard Developer
-
-**Why**: Pure UI/visualization work
-
-**Context to provide**: `.claude/personas/dashboard-developer.md`
-
----
-
-### Example 4: Backtest Analysis
-
-**Task**: Analyze why SPY agent had zero trades in backtest
-
-**Persona**: Risk & Data Analyst
-
-**Why**: Investigating backtest results and analyzing data
-
-**Context to provide**: `.claude/personas/risk-data-analyst.md`
-
----
-
-## Multi-Persona Tasks
-
-**Some tasks may span multiple personas**. In these cases:
-
-1. **Start with the primary persona** (where most work will be done)
-2. **Switch personas** if the task changes focus
-3. **Note the switch** explicitly to the AI
-
-### Example: End-to-End Feature
-
-**Task**: Add a new "portfolio rebalancing" feature
-
-**Breakdown**:
-1. **Core Platform Engineer**: Implement CLI command and core logic
-2. **Agent Specialist**: Adjust agent configurations for rebalancing
-3. **Dashboard Developer**: Add rebalancing status to dashboard
-4. **Risk & Data Analyst**: Backtest rebalancing strategy
-
-**Approach**: Work sequentially, switching personas at each phase
-
----
-
-## Persona File Sizes
-
-**Context reduction** compared to full `CLAUDE.md`:
-
-| Persona | Tokens (approx) | Reduction |
-|---------|-----------------|-----------|
-| Full CLAUDE.md | ~15,000 | 0% |
-| Core Platform Engineer | ~3,500 | 77% |
-| Agent Specialist | ~4,800 | 68% |
-| Dashboard Developer | ~2,200 | 85% |
-| Risk & Data Analyst | ~3,800 | 75% |
-
-**Average reduction: 76%**
-
-This means you can have **4x more interactions** within the same token budget!
+| `airflow/dags/` | Airflow Platform Engineer |
+| `db/migrations/`, `db/backfill_historical_data.py` | Airflow Platform Engineer |
+| `agents/agent_*/` | Agent Specialist |
+| `ztrade/sentiment/`, `ztrade/analysis/` | Agent Specialist |
+| `ztrade/decision/`, `ztrade/execution/` | Agent Specialist |
+| `ztrade/backtesting/`, `config/risk_limits.yaml` | Risk & Data Analyst |
+| `ztrade/core/database.py`, `ztrade/broker.py` | Airflow Platform Engineer |
 
 ---
 
 ## When to Use Full CLAUDE.md
 
-**Use the full `CLAUDE.md` when**:
+Use the complete `CLAUDE.md` when:
 - Starting a new development session (initial orientation)
-- Working on cross-cutting concerns (e.g., refactoring entire architecture)
-- Onboarding new developers
-- Creating high-level documentation
+- Working on cross-cutting architecture changes
 - Making strategic decisions affecting multiple systems
+- Onboarding new developers
+- Need complete agent portfolio details
 
-**Otherwise**: Use a persona file for focused, efficient development.
+Otherwise: **Use a persona file** for focused, efficient development.
 
 ---
 
-## Maintenance
+## Token Reduction
 
-### Keeping Personas Updated
+| File | Before | After | Reduction |
+|------|--------|-------|-----------|
+| README.md | 361 lines (~3,000 tokens) | 150 lines (~1,200 tokens) | 60% |
+| Airflow Platform Engineer | 612 lines (~5,000 tokens) | 250 lines (~2,000 tokens) | 60% |
+| Agent Specialist | 856 lines (~7,000 tokens) | 379 lines (~3,000 tokens) | 57% |
+| Risk & Data Analyst | 805 lines (~6,500 tokens) | 319 lines (~2,500 tokens) | 61% |
+| **Total** | **~21,500 tokens** | **~8,700 tokens** | **60% reduction** |
 
-When making significant changes:
-
-1. **Update the relevant persona file** (not all 4 + CLAUDE.md)
-2. **Update CLAUDE.md** if it's a major architectural change
-3. **Update this README** if personas need reclassification
-
-### Adding New Personas
-
-If a new specialized role emerges (e.g., "ML Engineer" for model training):
-
-1. Create `.claude/personas/new-persona.md`
-2. Extract relevant context from existing personas
-3. Update this README with decision tree logic
-4. Update CLAUDE.md to reference the new persona
+**Result**: 4x more interactions per session within same token budget.
 
 ---
 
 ## Best Practices
 
 1. **Always choose one persona** - don't mix contexts
-2. **Be explicit** - tell the AI which persona you're using
-3. **Switch personas deliberately** - announce when changing focus
-4. **Keep personas focused** - resist urge to add "just one more thing"
-5. **Update immediately** - when you add features, update the relevant persona
+2. **Switch deliberately** - announce when changing focus areas
+3. **Update immediately** - when adding features, update the relevant persona
+4. **Reference links** - use links to full docs instead of duplicating content
 
 ---
 
-## Quick Reference Card
+## Maintenance
 
-**Print and keep handy:**
+**Keeping Personas Updated**:
+- Update relevant persona file when making changes (not all 3 + CLAUDE.md)
+- Update CLAUDE.md only for major architectural changes
+- Update this README if personas need reclassification
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│              ZTRADE PERSONA QUICK SELECTOR                  │
-├─────────────────────────────────────────────────────────────┤
-│                                                             │
-│  CLI/DB/Docker/Celery     → Core Platform Engineer         │
-│  Agents/Sentiment/TA      → Agent Specialist               │
-│  Dashboard/UI/Charts      → Dashboard Developer            │
-│  Backtest/Risk/Data       → Risk & Data Analyst            │
-│                                                             │
-│  Cross-cutting concerns   → Full CLAUDE.md                 │
-│                                                             │
-└─────────────────────────────────────────────────────────────┘
-```
+**File Locations**:
+- Active: `.claude/personas/*.md`
+- Archived: `.claude/personas/_archived/*.md`
 
 ---
 
-## Questions?
-
-If unsure which persona to use:
-
-1. Check the decision tree above
-2. Look at the file/directory table
-3. Default to **Core Platform Engineer** if still uncertain
-4. You can always switch personas mid-session
-
----
-
-**Last Updated**: 2025-11-13
-**System Version**: 1.0
+**Last Updated**: 2025-11-30
+**System Version**: 2.0 (Airflow-based, 13 agents, 60% token reduction)
