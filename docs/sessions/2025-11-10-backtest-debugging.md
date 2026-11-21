@@ -1,5 +1,7 @@
 # Development Session: 2025-11-10 - Backtest System Debugging
 
+> Historical record from the retired application. Its performance figures lack a reproducible run at the audited commit. For the current baseline see the [operating guide](../../README.md).
+
 **Duration**: ~2 hours
 **Focus**: Debug and fix backtesting engine to execute trades
 **Status**: ✅ Complete - System fully functional

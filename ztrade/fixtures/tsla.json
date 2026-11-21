@@ -1,0 +1,323 @@
+{
+  "description": "Synthetic TSLA fixture. Prices, volume, news and sentiment labels are invented.",
+  "symbol": "TSLA",
+  "interval_minutes": 15,
+  "initial_bars": [
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T13:30:00+00:00",
+      "open": 100.0,
+      "high": 100.09,
+      "low": 99.97,
+      "close": 100.06,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T13:45:00+00:00",
+      "open": 100.1,
+      "high": 100.19,
+      "low": 100.07,
+      "close": 100.16,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T14:00:00+00:00",
+      "open": 100.2,
+      "high": 100.29,
+      "low": 100.17,
+      "close": 100.26,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T14:15:00+00:00",
+      "open": 100.3,
+      "high": 100.39,
+      "low": 100.27,
+      "close": 100.36,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T14:30:00+00:00",
+      "open": 100.4,
+      "high": 100.49,
+      "low": 100.37,
+      "close": 100.46,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T14:45:00+00:00",
+      "open": 100.5,
+      "high": 100.59,
+      "low": 100.47,
+      "close": 100.56,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T15:00:00+00:00",
+      "open": 100.6,
+      "high": 100.69,
+      "low": 100.57,
+      "close": 100.66,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T15:15:00+00:00",
+      "open": 100.7,
+      "high": 100.79,
+      "low": 100.67,
+      "close": 100.76,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T15:30:00+00:00",
+      "open": 100.8,
+      "high": 100.89,
+      "low": 100.77,
+      "close": 100.86,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T15:45:00+00:00",
+      "open": 100.9,
+      "high": 100.99,
+      "low": 100.87,
+      "close": 100.96,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T16:00:00+00:00",
+      "open": 101.0,
+      "high": 101.09,
+      "low": 100.97,
+      "close": 101.06,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T16:15:00+00:00",
+      "open": 101.1,
+      "high": 101.19,
+      "low": 101.07,
+      "close": 101.16,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T16:30:00+00:00",
+      "open": 101.2,
+      "high": 101.29,
+      "low": 101.17,
+      "close": 101.26,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T16:45:00+00:00",
+      "open": 101.3,
+      "high": 101.39,
+      "low": 101.27,
+      "close": 101.36,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T17:00:00+00:00",
+      "open": 101.4,
+      "high": 101.49,
+      "low": 101.37,
+      "close": 101.46,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T17:15:00+00:00",
+      "open": 101.5,
+      "high": 101.59,
+      "low": 101.47,
+      "close": 101.56,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T17:30:00+00:00",
+      "open": 101.6,
+      "high": 101.69,
+      "low": 101.57,
+      "close": 101.66,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T17:45:00+00:00",
+      "open": 101.7,
+      "high": 101.79,
+      "low": 101.67,
+      "close": 101.76,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T18:00:00+00:00",
+      "open": 101.8,
+      "high": 101.89,
+      "low": 101.77,
+      "close": 101.86,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T18:15:00+00:00",
+      "open": 101.9,
+      "high": 101.99,
+      "low": 101.87,
+      "close": 101.96,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T18:30:00+00:00",
+      "open": 102.0,
+      "high": 102.09,
+      "low": 101.97,
+      "close": 102.06,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T18:45:00+00:00",
+      "open": 102.1,
+      "high": 102.19,
+      "low": 102.07,
+      "close": 102.16,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T19:00:00+00:00",
+      "open": 102.2,
+      "high": 102.29,
+      "low": 102.17,
+      "close": 102.26,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T19:15:00+00:00",
+      "open": 102.3,
+      "high": 102.39,
+      "low": 102.27,
+      "close": 102.36,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T19:30:00+00:00",
+      "open": 102.4,
+      "high": 102.49,
+      "low": 102.37,
+      "close": 102.46,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-02T19:45:00+00:00",
+      "open": 102.5,
+      "high": 102.59,
+      "low": 102.47,
+      "close": 102.56,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-03T13:30:00+00:00",
+      "open": 102.6,
+      "high": 102.69,
+      "low": 102.57,
+      "close": 102.66,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-03T13:45:00+00:00",
+      "open": 102.7,
+      "high": 102.79,
+      "low": 102.67,
+      "close": 102.76,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-03T14:00:00+00:00",
+      "open": 102.8,
+      "high": 102.89,
+      "low": 102.77,
+      "close": 102.86,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-03T14:15:00+00:00",
+      "open": 102.9,
+      "high": 102.99,
+      "low": 102.87,
+      "close": 102.96,
+      "volume": 10000
+    },
+    {
+      "symbol": "TSLA",
+      "start": "2025-06-03T14:30:00+00:00",
+      "open": 103.0,
+      "high": 103.09,
+      "low": 102.97,
+      "close": 103.06,
+      "volume": 10000
+    }
+  ],
+  "events": [
+    {
+      "as_of": "2025-06-03T14:00:01+00:00",
+      "bid": 102.75,
+      "ask": 102.77,
+      "news": {
+        "provider_id": "synthetic-story-1",
+        "headline": "Fixture demand outlook rises",
+        "label": "positive"
+      }
+    },
+    {
+      "as_of": "2025-06-03T14:15:01+00:00",
+      "bid": 102.85,
+      "ask": 102.87
+    },
+    {
+      "as_of": "2025-06-03T14:30:01+00:00",
+      "bid": 102.95,
+      "ask": 102.97,
+      "news": {
+        "provider_id": "synthetic-story-1",
+        "headline": "Fixture demand outlook falls",
+        "label": "negative"
+      }
+    },
+    {
+      "as_of": "2025-06-03T14:45:01+00:00",
+      "bid": 102.06,
+      "ask": 104.06,
+      "news": {
+        "provider_id": "synthetic-story-1",
+        "headline": "Fixture demand outlook recovers",
+        "label": "positive"
+      }
+    }
+  ]
+}

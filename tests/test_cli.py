@@ -1,96 +1,24 @@
-"""Basic tests for CLI functionality."""
-import pytest
-import os
-import tempfile
+"""Exercise the installed entry point and its package resources outside the checkout."""
+
+import subprocess
+import sys
 from pathlib import Path
-from click.testing import CliRunner
-from cli.main import cli
+
+ENTRY_POINT = str(Path(sys.executable).with_name("ztrade"))
 
 
-def test_cli_hello():
-    """Test the hello command."""
-    runner = CliRunner()
-    result = runner.invoke(cli, ["hello"])
-    assert result.exit_code == 0
-    assert "Welcome to Ztrade!" in result.output
+def test_installed_cli(tmp_path):
+    result = subprocess.run(
+        [ENTRY_POINT, "--help"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    for command in ("doctor", "demo", "run-once", "reconcile", "backfill", "replay"):
+        assert command in result.stdout
 
-
-def test_cli_help():
-    """Test the help command."""
-    runner = CliRunner()
-    result = runner.invoke(cli, ["--help"])
-    assert result.exit_code == 0
-    assert "Ztrade" in result.output
-
-
-def test_cli_version():
-    """Test the version command."""
-    runner = CliRunner()
-    result = runner.invoke(cli, ["--version"])
-    assert result.exit_code == 0
-    assert "0.1.0" in result.output
-
-
-def test_agent_list():
-    """Test the agent list command."""
-    runner = CliRunner()
-    result = runner.invoke(cli, ["agent", "list"])
-    assert result.exit_code == 0
-    # Will show existing agents or "No agents found"
-
-
-def test_agent_help():
-    """Test the agent help command."""
-    runner = CliRunner()
-    result = runner.invoke(cli, ["agent", "--help"])
-    assert result.exit_code == 0
-    assert "agent" in result.output.lower()
-
-
-def test_company_help():
-    """Test the company help command."""
-    runner = CliRunner()
-    result = runner.invoke(cli, ["company", "--help"])
-    assert result.exit_code == 0
-    assert "company" in result.output.lower()
-
-
-def test_company_status():
-    """Test company status command."""
-    runner = CliRunner()
-    result = runner.invoke(cli, ["company", "status"])
-    assert result.exit_code == 0
-    assert "System Status" in result.output
-
-
-def test_agent_create_and_list():
-    """Test creating an agent and listing it."""
-    runner = CliRunner()
-
-    with runner.isolated_filesystem():
-        # Create agents directory
-        os.makedirs("agents")
-        os.makedirs("config")
-
-        # Create test agent with all prompts
-        result = runner.invoke(
-            cli,
-            ["agent", "create", "test_agent"],
-            input="TSLA\nTest Agent\nmomentum\naggressive\n"
-        )
-
-        # Check if create was successful
-        if result.exit_code == 0:
-            assert "created successfully" in result.output
-
-            # Try to list agents
-            result = runner.invoke(cli, ["agent", "list"])
-            assert result.exit_code == 0
-
-
-def test_agent_status_not_found():
-    """Test agent status for non-existent agent."""
-    runner = CliRunner()
-    result = runner.invoke(cli, ["agent", "status", "nonexistent_agent"])
-    assert result.exit_code == 0
-    assert "not found" in result.output.lower()
+    database = tmp_path / "ledger.sqlite"
+    for _ in range(2):
+        subprocess.run([ENTRY_POINT, "migrate", "--db", str(database)], cwd=tmp_path, check=True)
+    assert database.stat().st_size > 0

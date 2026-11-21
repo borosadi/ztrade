@@ -1,0 +1,30 @@
+# Alpaca IEX, raw prices and completed regular-session bars.
+universe = ["TSLA", "PLTR", "NET", "DDOG"]
+feed = "iex"
+bar_minutes = 15
+lookback_bars = 26
+refresh_overlap_bars = 3
+max_bar_age_minutes = 30
+max_quote_age_seconds = 90
+max_spread_bps = 35
+min_news_count = 1
+news_lookback_hours = 72
+news_max_age_hours = 24
+
+# Compare the latest completed close to its simple moving average.
+sma_bars = 20
+technical_confirmation_bps = 10
+entry_sentiment = 0.25
+exit_sentiment = -0.25
+max_holding_hours = 48
+stop_loss_fraction = 0.03
+take_profit_fraction = 0.06
+
+# Whole shares. Risk budget is a fraction of equity at the configured stop.
+initial_cash = 100000
+risk_per_trade_fraction = 0.001
+max_position_fraction = 0.05
+max_total_exposure_fraction = 0.8
+max_positions = 3
+daily_loss_fraction = 0.02
+max_daily_trades = 5

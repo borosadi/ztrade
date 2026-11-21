@@ -1,291 +1,431 @@
-"""Financial news fetching and sentiment analysis for trading decisions."""
+"""Alpaca News, append-only document/inference observations, point-in-time evidence."""
 
-from typing import Dict, Any, List, Optional
-from datetime import datetime, timedelta
-from ztrade.core.logger import get_logger
+import hashlib
+import json
+import os
+import sqlite3
+from collections.abc import Iterable
+from datetime import UTC, datetime, timedelta
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-logger = get_logger(__name__)
+from pydantic import Field, field_validator, model_validator
+
+from ztrade.contracts import Model, NewsEvidence, Status
+from ztrade.sentiment.finbert import Classifier, Probabilities
 
 
-class NewsAnalyzer:
-    """Analyzes financial news sentiment for trading symbols."""
+def _utc(value: datetime) -> datetime:
+    if value.utcoffset() is None:
+        raise ValueError("aware news timestamp required")
+    return value.astimezone(UTC)
 
-    def __init__(self):
-        """Initialize the news analyzer with Alpaca API and sentiment analyzer."""
-        self.sentiment_analyzer = None
-        self._init_sentiment_analyzer()
 
-    def _init_sentiment_analyzer(self):
-        """Initialize sentiment analysis using FinBERT."""
-        try:
-            from ztrade.sentiment.finbert import get_finbert_analyzer
-            self.sentiment_analyzer = get_finbert_analyzer()
-            logger.info("FinBERT sentiment analyzer initialized")
-        except ImportError as e:
-            logger.warning(f"FinBERT not available ({e}). Install with: pip install transformers torch")
-            self.sentiment_analyzer = None
-        except Exception as e:
-            logger.error(f"Failed to initialize FinBERT: {e}")
-            self.sentiment_analyzer = None
+def _stamp(value: datetime) -> str:
+    return _utc(value).isoformat(timespec="microseconds")
 
-    def get_news_sentiment(
-        self,
-        symbol: str,
-        lookback_hours: int = 24,
-        max_articles: int = 25
-    ) -> Dict[str, Any]:
-        """
-        Fetch recent news and analyze sentiment for a symbol.
 
-        Args:
-            symbol: Stock symbol (e.g., 'TSLA', 'IWM') or crypto (e.g., 'BTC/USD')
-            lookback_hours: How many hours back to fetch news
-            max_articles: Maximum number of articles to analyze
+def _hash(value: str) -> str:
+    return hashlib.sha256(value.encode()).hexdigest()
 
-        Returns:
-            Dict containing:
-            - overall_sentiment: 'positive', 'negative', or 'neutral'
-            - sentiment_score: Aggregate score (-1 to 1)
-            - confidence: Confidence in the sentiment (0 to 1)
-            - article_count: Number of articles analyzed
-            - top_headlines: List of recent headlines
-        """
-        if not self.sentiment_analyzer:
-            return {
-                "error": "Sentiment analyzer not available",
-                "overall_sentiment": "neutral",
-                "sentiment_score": 0.0,
-                "confidence": 0.0,
-                "article_count": 0
-            }
 
-        try:
-            # Fetch news from Alpaca
-            news_articles = self._fetch_alpaca_news(symbol, lookback_hours, max_articles)
+class NewsDocument(Model):
+    provider_id: str = Field(min_length=1)
+    source: str = Field(min_length=1)
+    url: str | None = None
+    symbols: tuple[str, ...]
+    published_at: datetime
+    updated_at: datetime
+    headline: str = Field(min_length=1)
+    summary: str = ""
 
-            if not news_articles:
-                logger.info(f"No news found for {symbol} in the last {lookback_hours} hours")
-                return {
-                    "overall_sentiment": "neutral",
-                    "sentiment_score": 0.0,
-                    "confidence": 0.0,
-                    "article_count": 0,
-                    "top_headlines": []
-                }
+    @field_validator("published_at", "updated_at")
+    @classmethod
+    def aware_time(cls, v):
+        return _utc(v)
 
-            # Analyze sentiment for each article
-            sentiments = []
-            headlines = []
+    @field_validator("symbols", mode="before")
+    @classmethod
+    def normalize_symbols(cls, values):
+        if isinstance(values, str):
+            values = values.split(",")
+        if not isinstance(values, (list, tuple)) or not all(isinstance(s, str) for s in values):
+            raise ValueError("symbols must be ticker strings")
+        return tuple(sorted({s.upper().strip() for s in values if s.strip()}))
 
-            content_count = 0
-            for article in news_articles:
-                # Use full content if available, otherwise fallback to headline + summary
-                content = article.get("content", "")
-                if content:
-                    # Limit content to first 5000 chars for performance
-                    # FinBERT uses 512 token window, but we chunk longer texts
-                    text = content[:5000]
-                    content_count += 1
-                else:
-                    # Fallback to headline + summary if no content
-                    text = article.get("headline", "")
-                    summary = article.get("summary", "")
-                    if summary:
-                        text += " " + summary
+    @field_validator("headline", "summary", "source", "provider_id", mode="before")
+    @classmethod
+    def whitespace(cls, value):
+        if isinstance(value, str):
+            return " ".join(value.split())
+        return value
 
-                if text.strip():  # Check for non-empty text
-                    scores = self.sentiment_analyzer.polarity_scores(text)
-                    sentiments.append(scores)
-                    headlines.append(article.get("headline", ""))
+    @field_validator("url")
+    @classmethod
+    def valid_url(cls, url):
+        if url is not None:
+            parts = urlsplit(url)
+            if parts.scheme.lower() not in {"https", "http"} or not parts.netloc:
+                raise ValueError("article URL must identify an HTTP source")
+        return url
 
-            if content_count > 0:
-                logger.info(f"Analyzed full content for {content_count}/{len(news_articles)} articles")
+    @model_validator(mode="after")
+    def valid_version(self):
+        if self.updated_at < self.published_at:
+            raise ValueError("article update precedes publication")
+        return self
 
-            if not sentiments:
-                return {
-                    "overall_sentiment": "neutral",
-                    "sentiment_score": 0.0,
-                    "confidence": 0.0,
-                    "article_count": 0,
-                    "top_headlines": []
-                }
+    @property
+    def text(self):
+        return f"{self.headline}\n{self.summary}".strip()
 
-            # Aggregate sentiment scores
-            avg_compound = sum(s["compound"] for s in sentiments) / len(sentiments)
-            avg_pos = sum(s["pos"] for s in sentiments) / len(sentiments)
-            avg_neg = sum(s["neg"] for s in sentiments) / len(sentiments)
-            avg_neu = sum(s["neu"] for s in sentiments) / len(sentiments)
+    @property
+    def version_id(self):
+        return _hash(self.model_dump_json())
 
-            # Determine overall sentiment
-            if avg_compound >= 0.05:
-                overall = "positive"
-            elif avg_compound <= -0.05:
-                overall = "negative"
+
+class DocumentSentiment(Model):
+    version_id: str
+    model_revision: str
+    tokenizer_revision: str
+    policy: str
+    status: Status
+    probabilities: Probabilities | None = None
+    error_type: str | None = None
+
+    @model_validator(mode="after")
+    def check_result(self):
+        if (self.status == Status.OBSERVED) != (self.probabilities is not None):
+            raise ValueError("observed sentiment requires probabilities")
+        return self
+
+
+def migrate_news(conn: sqlite3.Connection):
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS news_versions (
+            version_id TEXT PRIMARY KEY, provider_id TEXT NOT NULL,
+            source TEXT NOT NULL, url TEXT, symbols TEXT NOT NULL,
+            published_at TEXT NOT NULL, updated_at TEXT NOT NULL, first_seen TEXT NOT NULL,
+            text_hash TEXT NOT NULL, headline_hash TEXT NOT NULL, status TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS news_version_time ON news_versions(published_at, first_seen);
+        CREATE TABLE IF NOT EXISTS news_classifications (
+            version_id TEXT NOT NULL REFERENCES news_versions(version_id),
+            model TEXT NOT NULL, tokenizer TEXT NOT NULL, policy TEXT NOT NULL,
+            observed_at TEXT NOT NULL, status TEXT NOT NULL,
+            positive REAL, negative REAL, neutral REAL, error_type TEXT,
+            PRIMARY KEY(version_id, model, tokenizer, policy, observed_at)
+        );
+        CREATE TABLE IF NOT EXISTS news_acquisitions (
+            id INTEGER PRIMARY KEY, symbol TEXT NOT NULL, observed_at TEXT NOT NULL,
+            status TEXT NOT NULL, rejected INTEGER NOT NULL, unrelated INTEGER NOT NULL,
+            error_type TEXT
+        );
+        CREATE INDEX IF NOT EXISTS news_acquisition_time ON news_acquisitions(symbol,observed_at);
+    """)
+
+
+def _record_batch(conn, symbol, at, status, rejected=0, unrelated=0, error_type=None):
+    with conn:
+        conn.execute(
+            "INSERT INTO news_acquisitions(symbol, observed_at, status, rejected, unrelated, "
+            "error_type) VALUES (?,?,?,?,?,?)",
+            (symbol, _stamp(at), status.value, rejected, unrelated, error_type),
+        )
+
+
+def _classifier_key(classifier):
+    return classifier.model_revision, classifier.tokenizer_revision, classifier.policy
+
+
+def _classify(conn, doc, classifier, observed_at):
+    key = (doc.version_id, *_classifier_key(classifier))
+    if conn.execute(
+        "SELECT 1 FROM news_classifications WHERE version_id=? AND model=? AND tokenizer=? "
+        "AND policy=? AND status='observed'",
+        key,
+    ).fetchone():
+        return
+    try:
+        probabilities = Probabilities.model_validate(classifier.analyze(doc.text))
+        status, error = Status.OBSERVED, None
+    except Exception as exc:  # noqa: BLE001 - boundary errors become explicit status records
+        # Keep errors visible without recording secrets, full text or exception payloads.
+        probabilities, status, error = None, Status.UNAVAILABLE, type(exc).__name__
+    result = DocumentSentiment(
+        version_id=key[0],
+        model_revision=key[1],
+        tokenizer_revision=key[2],
+        policy=key[3],
+        status=status,
+        probabilities=probabilities,
+        error_type=error,
+    )
+    at = observed_at or datetime.now(UTC)
+    with conn:
+        conn.execute(
+            "INSERT OR IGNORE INTO news_classifications VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (
+                *key,
+                _stamp(at),
+                result.status.value,
+                probabilities.positive if probabilities else None,
+                probabilities.negative if probabilities else None,
+                probabilities.neutral if probabilities else None,
+                error,
+            ),
+        )
+
+
+def _ingest(conn, symbol, documents, observed_at, classifier, rejected):
+    symbol = symbol.strip().upper()
+    seen_at = observed_at or datetime.now(UTC)
+    related = []
+    unrelated = 0
+    with conn:
+        for doc in documents:
+            if doc.updated_at > seen_at:
+                rejected += 1
+                continue
+            conn.execute(
+                "INSERT OR IGNORE INTO news_versions VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    doc.version_id,
+                    doc.provider_id,
+                    doc.source,
+                    doc.url,
+                    json.dumps(doc.symbols),
+                    _stamp(doc.published_at),
+                    _stamp(doc.updated_at),
+                    _stamp(seen_at),
+                    _hash(doc.text),
+                    _hash(doc.headline.casefold()),
+                    Status.OBSERVED.value,
+                ),
+            )
+            if symbol in doc.symbols:
+                related.append(doc)
             else:
-                overall = "neutral"
+                unrelated += 1
+    # Commit source metadata before potentially expensive, fallible inference.
+    for doc in related:
+        _classify(conn, doc, classifier, observed_at)
+    status = Status.INVALID if rejected else Status.OBSERVED
+    _record_batch(
+        conn,
+        symbol,
+        observed_at or datetime.now(UTC),
+        status,
+        rejected,
+        unrelated,
+    )
+    return status
 
-            # Calculate confidence based on consistency
-            # High confidence if most articles agree
-            positive_count = sum(1 for s in sentiments if s["compound"] > 0.05)
-            negative_count = sum(1 for s in sentiments if s["compound"] < -0.05)
-            neutral_count = len(sentiments) - positive_count - negative_count
 
-            max_agreement = max(positive_count, negative_count, neutral_count)
-            confidence = max_agreement / len(sentiments) if len(sentiments) > 0 else 0
+def ingest_news(
+    conn,
+    symbol: str,
+    documents: Iterable[NewsDocument],
+    observed_at: datetime,
+    classifier: Classifier,
+) -> Status:
+    """Record fixture documents at a controlled observation and inference time."""
+    return _ingest(conn, symbol, documents, _utc(observed_at), classifier, rejected=0)
 
-            result = {
-                "overall_sentiment": overall,
-                "sentiment_score": round(avg_compound, 3),
-                "confidence": round(confidence, 2),
-                "article_count": len(sentiments),
-                "top_headlines": headlines[:5],  # Top 5 headlines
-                "details": {
-                    "positive": round(avg_pos, 2),
-                    "negative": round(avg_neg, 2),
-                    "neutral": round(avg_neu, 2),
-                    "positive_articles": positive_count,
-                    "negative_articles": negative_count,
-                    "neutral_articles": neutral_count
-                }
-            }
 
-            logger.info(
-                f"News sentiment for {symbol}: {overall} "
-                f"(score: {avg_compound:.2f}, confidence: {confidence:.2f}, "
-                f"articles: {len(sentiments)})"
+def acquire_news(
+    conn,
+    symbol: str,
+    start: datetime,
+    end: datetime,
+    classifier: Classifier,
+    *,
+    client=None,
+    observed_at: datetime | None = None,
+) -> Status:
+    """Read every page of a bounded inclusive Alpaca interval. Record failures by type."""
+    symbol = symbol.strip().upper()
+    start, end = _utc(start), _utc(end)
+    if start > end or end - start > timedelta(days=366):
+        raise ValueError("news interval must be ordered and at most 366 days")
+    docs = []
+    rejected = 0
+    try:
+        from alpaca.data.requests import NewsRequest
+
+        from ztrade.alpaca_clients import EquityNewsClient
+
+        if client is None:
+            client = EquityNewsClient(os.environ["ALPACA_API_KEY"], os.environ["ALPACA_SECRET_KEY"])
+        token = None
+        tokens = set()
+        while True:
+            req = NewsRequest(
+                symbols=symbol,
+                start=start,
+                end=end,
+                limit=50,
+                sort="asc",
+                include_content=False,
+                page_token=token,
             )
+            # NewsClient.get gives access to the provider's per-page continuation token.
+            response = client.get("/news", data=req.to_request_fields())
+            if not isinstance(response["news"], list):
+                raise TypeError("invalid news page")
+            for raw in response["news"]:
+                try:
+                    docs.append(
+                        NewsDocument(
+                            provider_id=str(int(raw["id"])),
+                            source=raw["source"],
+                            url=raw.get("url"),
+                            symbols=raw["symbols"],
+                            published_at=raw["created_at"],
+                            updated_at=raw["updated_at"],
+                            headline=raw["headline"],
+                            summary=raw.get("summary") or "",
+                        )
+                    )
+                except (ValueError, KeyError, TypeError):
+                    rejected += 1
+            token = response.get("next_page_token")
+            if not token:
+                break
+            if token in tokens:
+                raise ValueError("repeated news continuation token")
+            tokens.add(token)
+    except Exception as exc:  # noqa: BLE001 - boundary errors become explicit status records
+        _record_batch(
+            conn,
+            symbol,
+            observed_at or datetime.now(UTC),
+            Status.UNAVAILABLE,
+            rejected,
+            error_type=type(exc).__name__,
+        )
+        return Status.UNAVAILABLE
+    return _ingest(conn, symbol, docs, observed_at, classifier, rejected)
 
-            return result
 
-        except Exception as e:
-            logger.error(f"Error analyzing news sentiment for {symbol}: {e}")
-            return {
-                "error": str(e),
-                "overall_sentiment": "neutral",
-                "sentiment_score": 0.0,
-                "confidence": 0.0,
-                "article_count": 0
-            }
+def _canonical_url(url: str | None):
+    if not url:
+        return None
+    parts = urlsplit(url)
+    # Preserve identity-bearing query keys while ignoring common tracking parameters.
+    params = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if not k.lower().startswith("utm_") and k not in {"gclid", "fbclid"}
+    ]
+    return urlunsplit(
+        (
+            parts.scheme.lower(),
+            parts.netloc.lower(),
+            parts.path.rstrip("/"),
+            urlencode(sorted(params)),
+            "",
+        )
+    )
 
-    def _fetch_alpaca_news(
-        self,
-        symbol: str,
-        lookback_hours: int,
-        max_articles: int
-    ) -> List[Dict[str, Any]]:
+
+def news_evidence(
+    conn,
+    symbol: str,
+    as_of: datetime,
+    *,
+    classifier: Classifier,
+    lookback_hours: float = 72,
+    max_age_hours: float = 24,
+    min_documents: int = 1,
+) -> NewsEvidence:
+    """Select latest known document and inference per provider ID before measuring relevance."""
+    if min_documents < 1 or min(lookback_hours, max_age_hours) <= 0:
+        raise ValueError("news count, lookback and age must be positive")
+    as_of = _utc(as_of)
+    start, end = _stamp(as_of - timedelta(hours=lookback_hours)), _stamp(as_of)
+    symbol = symbol.strip().upper()
+    cur = conn.cursor()
+    cur.row_factory = sqlite3.Row
+    batches = cur.execute(
+        "SELECT * FROM news_acquisitions WHERE symbol=? AND observed_at BETWEEN ? AND ? "
+        "ORDER BY observed_at DESC,id DESC",
+        (symbol, start, end),
+    ).fetchall()
+    rejected = batches[0]["rejected"] if batches else 0
+    unrelated = batches[0]["unrelated"] if batches else 0
+    acquisition_failures = sum(batch["status"] == Status.UNAVAILABLE.value for batch in batches)
+
+    # Apply symbol membership AFTER ranking. A correction can remove the issuer from a story.
+    rows = cur.execute(
         """
-        Fetch news articles from Alpaca News API.
+        WITH versions AS (
+            SELECT v.*, ROW_NUMBER() OVER (PARTITION BY provider_id
+                ORDER BY updated_at DESC,first_seen DESC,rowid DESC) AS rn
+            FROM news_versions v WHERE first_seen<=? AND updated_at<=? AND published_at<=?
+        ), inferences AS (
+            SELECT c.*, ROW_NUMBER() OVER (PARTITION BY version_id
+                ORDER BY observed_at DESC) AS rn FROM news_classifications c
+            WHERE model=? AND tokenizer=? AND policy=? AND observed_at<=?
+        )
+        SELECT v.*, c.status AS inference_status, c.positive,c.neutral,c.negative
+        FROM versions v LEFT JOIN inferences c ON c.version_id=v.version_id AND c.rn=1
+        WHERE v.rn=1 AND v.published_at>=?
+          AND EXISTS (SELECT 1 FROM json_each(v.symbols) WHERE value=?)
+        ORDER BY v.published_at,v.provider_id
+    """,
+        (end, end, end, *_classifier_key(classifier), end, start, symbol),
+    ).fetchall()
 
-        Args:
-            symbol: Stock symbol
-            lookback_hours: Hours to look back
-            max_articles: Maximum articles to fetch
+    urls, headlines, sources = set(), set(), set()
+    ids, scores, uncertainties = [], [], []
+    failed = 0
+    newest = None
+    for row in rows:
+        url, headline = _canonical_url(row["url"]), row["headline_hash"]
+        duplicate = headline in headlines or (url and url in urls)
+        headlines.add(headline)
+        if url:
+            urls.add(url)
+        if duplicate:
+            continue
+        published = datetime.fromisoformat(row["published_at"])
+        if row["inference_status"] != Status.OBSERVED.value:
+            failed += as_of - published <= timedelta(hours=max_age_hours)
+            continue
+        newest = published if newest is None else max(newest, published)
+        if as_of - published > timedelta(hours=max_age_hours):
+            continue
+        ids.append(row["version_id"])
+        sources.add(row["source"])
+        scores.append(row["positive"] - row["negative"])
+        uncertainties.append(1 - max(row["positive"], row["negative"], row["neutral"]))
 
-        Returns:
-            List of news article dicts
-        """
-        try:
-            from alpaca.data.historical import NewsClient
-            from alpaca.data.requests import NewsRequest
-            import os
-            from dotenv import load_dotenv
-
-            load_dotenv()
-
-            # Initialize Alpaca News client
-            api_key = os.getenv("ALPACA_API_KEY")
-            secret_key = os.getenv("ALPACA_SECRET_KEY")
-
-            if not api_key or not secret_key:
-                logger.warning("Alpaca API keys not found. Cannot fetch news.")
-                return []
-
-            news_client = NewsClient(api_key, secret_key)
-
-            # Calculate time range
-            end_time = datetime.now()
-            start_time = end_time - timedelta(hours=lookback_hours)
-
-            # Create news request
-            request = NewsRequest(
-                symbols=symbol,  # Single symbol as string, not list
-                start=start_time,
-                end=end_time,
-                limit=max_articles,
-                sort="desc",  # Most recent first
-                include_content=True,  # Fetch full article content
-                exclude_contentless=True  # Only articles with content
-            )
-
-            # Fetch news
-            news_response = news_client.get_news(request)
-
-            # Convert to list of dicts
-            articles = []
-
-            # Handle different response formats
-            if hasattr(news_response, '__iter__'):
-                for idx, article in enumerate(news_response):
-                    # Handle tuple format (symbol, news_item)
-                    if isinstance(article, tuple):
-                        # The tuple is (symbol_str, dict_with_news)
-                        article = article[1] if len(article) > 1 else article[0]
-
-                        # If it's a dict with 'news' key, extract the actual news object
-                        if isinstance(article, dict) and 'news' in article:
-                            article = article['news']
-
-                    # Handle if article is a list of news items
-                    if isinstance(article, list):
-                        news_items = article
-                    else:
-                        news_items = [article]
-
-                    # Process each news item
-                    for news_item in news_items:
-                        if news_item is None:
-                            continue
-
-                        try:
-                            # Check if it's a dict or object
-                            if isinstance(news_item, dict):
-                                article_dict = {
-                                    "headline": news_item.get('headline', ''),
-                                    "summary": news_item.get('summary', ''),
-                                    "content": news_item.get('content', ''),
-                                    "author": news_item.get('author', ''),
-                                    "created_at": str(news_item.get('created_at', '')),
-                                    "url": news_item.get('url', ''),
-                                    "source": news_item.get('source', '')
-                                }
-                            else:
-                                # It's an object with attributes
-                                article_dict = {
-                                    "headline": getattr(news_item, 'headline', ''),
-                                    "summary": getattr(news_item, 'summary', ''),
-                                    "content": getattr(news_item, 'content', ''),
-                                    "author": getattr(news_item, 'author', ''),
-                                    "created_at": str(getattr(news_item, 'created_at', '')),
-                                    "url": getattr(news_item, 'url', ''),
-                                    "source": getattr(news_item, 'source', '')
-                                }
-
-                            articles.append(article_dict)
-                        except Exception as e:
-                            logger.warning(f"Could not parse news item: {e}")
-                            continue
-
-            logger.info(f"Fetched {len(articles)} news articles for {symbol}")
-            return articles
-
-        except ImportError:
-            logger.warning("alpaca-py library not installed. Install with: pip install alpaca-py")
-            return []
-        except Exception as e:
-            logger.error(f"Error fetching news from Alpaca: {e}")
-            return []
-
-
-def get_news_analyzer() -> NewsAnalyzer:
-    """Factory function to get news analyzer instance."""
-    return NewsAnalyzer()
+    if not batches or batches[0]["status"] == Status.UNAVAILABLE.value:
+        status = Status.UNAVAILABLE
+    elif batches[0]["status"] == Status.INVALID.value:
+        status = Status.INVALID
+    elif failed:
+        status = Status.UNAVAILABLE
+    elif newest is not None and as_of - newest > timedelta(hours=max_age_hours):
+        status = Status.STALE
+    elif len(ids) < min_documents:
+        status = Status.INSUFFICIENT
+    else:
+        status = Status.OBSERVED
+    return NewsEvidence(
+        model_revision=classifier.model_revision,
+        tokenizer_revision=classifier.tokenizer_revision,
+        extraction_policy=classifier.policy,
+        status=status,
+        score=sum(scores) / len(scores) if status == Status.OBSERVED else None,
+        unique_count=len(ids),
+        newest_at=newest,
+        newest_age_hours=(as_of - newest).total_seconds() / 3600 if newest else None,
+        sources=tuple(sorted(sources)),
+        document_ids=tuple(ids),
+        rejected=rejected,
+        unrelated=unrelated,
+        acquisition_failures=acquisition_failures,
+        inference_failures=failed,
+        mean_uncertainty=sum(uncertainties) / len(uncertainties) if uncertainties else None,
+    )
