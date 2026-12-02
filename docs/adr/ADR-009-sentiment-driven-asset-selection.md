@@ -1,5 +1,7 @@
 # ADR-009: Sentiment-Driven Asset Selection Strategy
 
+> Historical record from the retired application. Its performance figures lack a reproducible run at the audited commit. For the current baseline see the [operating guide](../../README.md).
+
 **Status**: Proposed
 **Date**: 2025-11-13
 **Authors**: Ztrade Development Team

@@ -1,5 +1,7 @@
 # Architecture Decision Records (ADRs)
 
+> Historical record from the retired application. Its performance figures lack a reproducible run at the audited commit. For the current baseline see the [operating guide](../../README.md).
+
 This directory contains all architectural decisions made for the Ztrade trading system.
 
 ## What is an ADR?

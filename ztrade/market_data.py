@@ -1,400 +1,354 @@
-"""Market data and technical analysis utilities."""
-from typing import Dict, Any, List, Optional
-from datetime import datetime, timedelta
-from ztrade.broker import get_broker
-from ztrade.core.mcp_client import get_mcp_client
-from ztrade.sentiment.aggregator import get_sentiment_aggregator
-from ztrade.core.database import market_data_store
-from ztrade.core.logger import get_logger
+"""One-feed regular-session bars and quotes with point-in-time revision history."""
 
-logger = get_logger(__name__)
+from __future__ import annotations
+
+import math
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Iterable
+
+from .calendar import bounds, completed_starts, session_date, utc
+from .contracts import Bar, MarketObservation, Quality, Quote, Status
 
 
-class MarketDataProvider:
-    """Provides market data and technical analysis for trading decisions."""
+@dataclass(frozen=True)
+class IngestCounts:
+    inserted: int = 0
+    updated: int = 0
+    unchanged: int = 0
+    rejected: int = 0
+    excluded: int = 0  # well-formed time outside regular session / incomplete
 
-    def __init__(self):
-        self.broker = get_broker()
-        self.mcp_client = get_mcp_client()
-        self.sentiment_aggregator = get_sentiment_aggregator()
 
-    def get_market_context(
-        self, symbol: str, timeframe: str = "15m", lookback_periods: int = 100
-    ) -> Dict[str, Any]:
-        """
-        Get comprehensive market context for a symbol.
+def _stamp(value: datetime) -> str:
+    return utc(value).isoformat(timespec="microseconds")
 
-        Args:
-            symbol: Asset symbol (e.g., 'TSLA', 'IWM', 'BTC/USD')
-            timeframe: Time interval (5m, 15m, 1h, 4h, daily)
-            lookback_periods: Number of historical periods to analyze
 
-        Returns:
-            Dict with market context including:
-            - current_price
-            - price_change_24h
-            - volume_analysis
-            - technical_indicators
-            - trend_analysis
-            - support_resistance levels
-        """
-        context = {
-            "symbol": symbol,
-            "timeframe": timeframe,
-            "timestamp": datetime.now().isoformat(),
-        }
+def _check_window(start, end, observed_at):
+    if not utc(start) < utc(end) <= utc(observed_at):
+        raise ValueError("expected start < end <= observation time")
+    if end - start > timedelta(days=366):
+        raise ValueError("backfill is limited to 366 days per request")
 
-        try:
-            # Get current price from Alpaca (primary) or MCP (fallback)
+
+def migrate_market(conn: sqlite3.Connection):
+    """Add only baseline tables. Legacy historical records lack feed/revision metadata."""
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS baseline_bar (
+            id INTEGER PRIMARY KEY, symbol TEXT NOT NULL, source TEXT NOT NULL,
+            feed TEXT NOT NULL, minutes INTEGER NOT NULL, adjustment TEXT NOT NULL,
+            start TEXT NOT NULL, observed TEXT NOT NULL, revision INTEGER NOT NULL,
+            open REAL NOT NULL, high REAL NOT NULL, low REAL NOT NULL, close REAL NOT NULL,
+            volume REAL NOT NULL,
+            UNIQUE(symbol,source,feed,minutes,adjustment,start,revision));
+        CREATE INDEX IF NOT EXISTS baseline_bar_window ON baseline_bar
+            (symbol,source,feed,minutes,adjustment,start,observed);
+        CREATE TABLE IF NOT EXISTS baseline_watermark (
+            symbol TEXT, source TEXT, feed TEXT, minutes INTEGER, adjustment TEXT,
+            last_start TEXT NOT NULL, PRIMARY KEY(symbol,source,feed,minutes,adjustment));
+        CREATE TABLE IF NOT EXISTS baseline_quote (
+            id INTEGER PRIMARY KEY, symbol TEXT NOT NULL, source TEXT NOT NULL, feed TEXT NOT NULL,
+            at TEXT NOT NULL, observed TEXT NOT NULL, bid REAL NOT NULL, ask REAL NOT NULL);
+        CREATE INDEX IF NOT EXISTS baseline_quote_window ON baseline_quote(symbol,source,feed,observed);
+        CREATE TABLE IF NOT EXISTS baseline_market_attempt (
+            id INTEGER PRIMARY KEY, symbol TEXT, source TEXT, feed TEXT, minutes INTEGER,
+            observed TEXT NOT NULL, status TEXT NOT NULL, reason TEXT NOT NULL);
+    """)
+
+
+class AlpacaMarket:
+    """alpaca-py follows next_page_token for get_stock_bars without a total limit."""
+
+    def __init__(self, api_key: str, secret_key: str):
+        from ztrade.alpaca_clients import StockClient
+
+        self.client = StockClient(api_key, secret_key)
+
+    def bars(self, symbol, start, end, minutes, feed):
+        from alpaca.common.enums import Sort
+        from alpaca.data.enums import Adjustment, DataFeed
+        from alpaca.data.requests import StockBarsRequest
+        from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
+
+        request = StockBarsRequest(
+            symbol_or_symbols=symbol,
+            timeframe=TimeFrame(minutes, TimeFrameUnit.Minute),
+            start=utc(start),
+            end=utc(end) - timedelta(microseconds=1),
+            adjustment=Adjustment.RAW,
+            feed=DataFeed(feed),
+            sort=Sort.ASC,
+        )
+        return self.client.get_stock_bars(request).data.get(symbol, [])
+
+    def quote(self, symbol, feed):
+        from alpaca.data.enums import DataFeed
+        from alpaca.data.requests import StockLatestQuoteRequest
+
+        item = self.client.get_stock_latest_quote(
+            StockLatestQuoteRequest(symbol_or_symbols=symbol, feed=DataFeed(feed))
+        )[symbol]
+        return Quote(symbol=item.symbol, at=item.timestamp, bid=item.bid_price, ask=item.ask_price)
+
+
+def _key(settings, symbol, source):
+    if symbol not in settings.universe:
+        raise ValueError("symbol outside configured stock universe")
+    return symbol, source, settings.feed, settings.bar_minutes, "raw"
+
+
+_SCOPE = "symbol=? AND source=? AND feed=? AND minutes=? AND adjustment=?"
+
+
+def ingest_bars(
+    conn,
+    settings,
+    symbol: str,
+    start: datetime,
+    end: datetime,
+    observed_at: datetime,
+    bars: Iterable,
+    *,
+    source="synthetic",
+) -> IngestCounts:
+    _check_window(start, end, observed_at)
+    key = _key(settings, symbol, source)
+    observed = _stamp(observed_at)
+    step = timedelta(minutes=settings.bar_minutes)
+    previous = latest = None
+    inserted = updated = unchanged = rejected = excluded = 0
+    # Serialize compare/append/watermark even for connections in autocommit mode.
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for item in bars:
             try:
-                # Try Alpaca first for real-time data
-                quote = self.broker.get_latest_quote(symbol)
-                if quote:
-                    context["current_price"] = quote.get("ask", quote.get("bid", 0))
-                    context["quote"] = {
-                        "symbol": symbol,
-                        "bid": quote.get("bid", 0),
-                        "ask": quote.get("ask", 0),
-                        "price": quote.get("ask", quote.get("bid", 0))
-                    }
-                    logger.info(f"Alpaca quote for {symbol}: ${context['current_price']:.2f}")
-                else:
-                    # Fallback to Yahoo Finance via MCP
-                    quote_data = self.mcp_client.get_quote(symbol)
-                    if "error" not in quote_data:
-                        context["current_price"] = quote_data.get("price", 0)
-                        context["quote"] = quote_data
-                    else:
-                        logger.warning(f"No quote available for {symbol}")
-                        context["current_price"] = 0
-            except Exception as e:
-                logger.warning(f"Could not fetch quote for {symbol}: {e}")
-                context["current_price"] = 0
-
-            # Get technical indicators from MCP
-            try:
-                indicators = self.mcp_client.get_technical_indicators(symbol, period="3mo", interval=self._convert_timeframe(timeframe))
-                if "error" not in indicators:
-                    context["technical_indicators"] = indicators
-            except Exception as e:
-                logger.warning(f"Could not fetch indicators for {symbol}: {e}")
-
-            # Get trend analysis from MCP
-            try:
-                trend = self.mcp_client.analyze_trend(symbol, period="1mo")
-                if "error" not in trend:
-                    context["trend_analysis"] = trend
-            except Exception as e:
-                logger.warning(f"Could not fetch trend for {symbol}: {e}")
-
-            # Get multi-source sentiment analysis (News + Reddit + SEC)
-            try:
-                sentiment = self.sentiment_aggregator.get_aggregated_sentiment(
-                    symbol,
-                    news_lookback_hours=24,
-                    reddit_lookback_hours=24,
-                    sec_lookback_days=30
+                at = utc(item.start if isinstance(item, Bar) else item.timestamp)
+                if item.symbol != symbol or at < start or at >= end:
+                    raise ValueError("unexpected symbol or timestamp")
+                if previous is not None and at <= previous:
+                    raise ValueError("duplicate or out-of-order bar")
+                previous = at
+                session = bounds(session_date(at))
+                if not session or at < session[0] or at >= session[1] or at + step > end:
+                    excluded += 1
+                    continue
+                if (at - session[0]) % step or at + step > session[1]:
+                    raise ValueError("bar off interval grid")
+                opening, high, low, close, volume = values = tuple(
+                    float(getattr(item, name))
+                    for name in ("open", "high", "low", "close", "volume")
                 )
-                if "error" not in sentiment:
-                    context["sentiment"] = sentiment
-                    sources_str = ", ".join(sentiment.get("sources_used", []))
-                    logger.info(
-                        f"Aggregated sentiment for {symbol}: {sentiment['overall_sentiment']} "
-                        f"(score: {sentiment['sentiment_score']}, "
-                        f"confidence: {sentiment['confidence']}, "
-                        f"sources: {sources_str}, "
-                        f"agreement: {sentiment.get('agreement_level', 0):.0%})"
-                    )
-            except Exception as e:
-                logger.warning(f"Could not fetch aggregated sentiment for {symbol}: {e}")
-
-            # Get historical bars for additional analysis
-            bars = self._get_historical_bars(symbol, timeframe, lookback_periods)
-
-            if bars and len(bars) > 0:
-                # Store bars in context for technical analyzer
-                context["bars"] = bars
-
-                context["historical_data"] = {
-                    "bars_count": len(bars),
-                    "oldest_timestamp": bars[0]["timestamp"],
-                    "newest_timestamp": bars[-1]["timestamp"],
-                }
-
-                # Calculate technical indicators
-                context["technical_indicators"] = self._calculate_indicators(bars)
-
-                # Analyze trend
-                context["trend_analysis"] = self._analyze_trend(bars)
-
-                # Find support/resistance
-                context["levels"] = self._find_support_resistance(bars)
-
-                # Volume analysis
-                context["volume_analysis"] = self._analyze_volume(bars)
-
-                # Price action
-                context["price_action"] = self._analyze_price_action(bars)
-            else:
-                logger.warning(f"No historical data available for {symbol}")
-                context["bars"] = []
-                context["data_available"] = False
-
-        except Exception as e:
-            logger.error(f"Error getting market context for {symbol}: {e}")
-            context["error"] = str(e)
-
-        return context
-
-    def _convert_timeframe(self, timeframe: str) -> str:
-        """Convert agent timeframe to Yahoo Finance interval."""
-        mapping = {
-            "5m": "5m",
-            "15m": "15m",
-            "1h": "1h",
-            "4h": "1h",  # Yahoo doesn't have 4h, use 1h
-            "daily": "1d",
-            "1d": "1d"
-        }
-        return mapping.get(timeframe, "1d")
-
-    def _get_historical_bars(
-        self, symbol: str, timeframe: str, lookback: int
-    ) -> List[Dict[str, Any]]:
-        """
-        Fetch historical price bars from database (primary) or MCP (fallback).
-
-        Args:
-            symbol: Asset symbol
-            timeframe: Time interval
-            lookback: Number of periods
-
-        Returns:
-            List of bar dictionaries with OHLCV data
-        """
-        logger.info(f"Fetching {lookback} {timeframe} bars for {symbol}")
-
-        try:
-            # Try database first
-            db_bars = market_data_store.get_latest_bars(symbol, timeframe, lookback)
-
-            if db_bars and len(db_bars) >= min(lookback // 2, 20):
-                logger.info(f"Fetched {len(db_bars)} bars from database for {symbol}")
-                # Convert database format to expected format and reverse order (oldest first)
-                bars = []
-                for bar in reversed(db_bars):  # Database returns newest first
-                    bars.append({
-                        "timestamp": bar["timestamp"].isoformat() if hasattr(bar["timestamp"], "isoformat") else str(bar["timestamp"]),
-                        "open": float(bar["open"]),
-                        "high": float(bar["high"]),
-                        "low": float(bar["low"]),
-                        "close": float(bar["close"]),
-                        "volume": int(bar["volume"]) if bar["volume"] else 0,
-                    })
-                return bars
-
-            # Fallback to MCP if insufficient database data
-            logger.info(f"Database has {len(db_bars) if db_bars else 0} bars, falling back to MCP")
-
-            # Determine period based on lookback and timeframe
-            interval = self._convert_timeframe(timeframe)
-
-            # Calculate appropriate period
-            if "m" in interval:  # minutes
-                period = "5d"  # 5 days of minute data
-            elif "h" in interval:  # hours
-                period = "1mo"  # 1 month of hourly data
-            else:  # daily
-                period = "1y"  # 1 year of daily data
-
-            # Get data from MCP
-            hist_data = self.mcp_client.get_historical_data(
-                symbol, period=period, interval=interval
+                if (
+                    not all(math.isfinite(n) for n in values)
+                    or not 0 < low <= min(opening, close) <= max(opening, close) <= high
+                    or volume < 0
+                    or not volume.is_integer()
+                ):
+                    raise ValueError("invalid OHLCV")
+            except (ValueError, TypeError, OverflowError, AttributeError):
+                rejected += 1
+                continue
+            row_key = (*key, _stamp(at))
+            row = conn.execute(
+                f"SELECT revision,observed,open,high,low,close,volume FROM baseline_bar "
+                f"WHERE {_SCOPE} AND start=? ORDER BY revision DESC LIMIT 1",
+                row_key,
+            ).fetchone()
+            if row and row[1] > observed:
+                rejected += 1  # never backdate a revision
+                continue
+            latest = row_key[-1]
+            if row and tuple(row[2:]) == values:
+                unchanged += 1
+                continue
+            conn.execute(
+                """INSERT INTO baseline_bar
+                (symbol,source,feed,minutes,adjustment,start,observed,revision,open,high,low,close,volume)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (*row_key, observed, row[0] + 1 if row else 1, *values),
             )
+            if row:
+                updated += 1
+            else:
+                inserted += 1
+        if latest:
+            conn.execute(
+                """INSERT INTO baseline_watermark VALUES(?,?,?,?,?,?)
+                ON CONFLICT(symbol,source,feed,minutes,adjustment) DO UPDATE SET
+                last_start=MAX(last_start,excluded.last_start)""",
+                (*key, latest),
+            )
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    return IngestCounts(inserted, updated, unchanged, rejected, excluded)
 
-            if "error" in hist_data:
-                logger.warning(f"Error fetching historical data: {hist_data['error']}")
-                return []
 
-            # Convert to bar format
-            bars = []
-            for price_point in hist_data.get("prices", []):
-                bars.append({
-                    "timestamp": price_point["date"],
-                    "close": price_point["close"],
-                    "volume": price_point["volume"],
-                    "open": price_point.get("open", price_point["close"]),
-                    "high": price_point.get("high", price_point["close"]),
-                    "low": price_point.get("low", price_point["close"]),
-                })
-
-            logger.info(f"Fetched {len(bars)} bars for {symbol}")
-            return bars
-
-        except Exception as e:
-            logger.error(f"Error fetching historical bars for {symbol}: {e}")
-            return []
-
-    def _calculate_indicators(self, bars: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """Calculate technical indicators from price bars."""
-        if not bars or len(bars) < 20:
-            return {"insufficient_data": True}
-
-        closes = [bar["close"] for bar in bars]
-
-        indicators = {}
-
-        # Simple Moving Averages
-        if len(closes) >= 20:
-            indicators["sma_20"] = sum(closes[-20:]) / 20
-
-        if len(closes) >= 50:
-            indicators["sma_50"] = sum(closes[-50:]) / 50
-
-        # RSI (simplified)
-        if len(closes) >= 14:
-            indicators["rsi_14"] = self._calculate_rsi(closes, 14)
-
-        # Current vs SMA (momentum)
-        if "sma_20" in indicators:
-            current = closes[-1]
-            indicators["price_vs_sma20"] = (
-                (current - indicators["sma_20"]) / indicators["sma_20"]
-            ) * 100
-
-        return indicators
-
-    def _calculate_rsi(self, prices: List[float], period: int = 14) -> float:
-        """Calculate Relative Strength Index."""
-        if len(prices) < period + 1:
-            return 50.0  # Neutral
-
-        deltas = [prices[i] - prices[i - 1] for i in range(1, len(prices))]
-
-        gains = [d if d > 0 else 0 for d in deltas[-period:]]
-        losses = [-d if d < 0 else 0 for d in deltas[-period:]]
-
-        avg_gain = sum(gains) / period
-        avg_loss = sum(losses) / period
-
-        if avg_loss == 0:
-            return 100.0
-
-        rs = avg_gain / avg_loss
-        rsi = 100 - (100 / (1 + rs))
-
-        return round(rsi, 2)
-
-    def _analyze_trend(self, bars: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """Analyze price trend."""
-        if len(bars) < 10:
-            return {"trend": "unknown", "strength": 0}
-
-        closes = [bar["close"] for bar in bars]
-
-        # Simple trend detection
-        recent_closes = closes[-10:]
-        first_half_avg = sum(recent_closes[:5]) / 5
-        second_half_avg = sum(recent_closes[5:]) / 5
-
-        change_pct = ((second_half_avg - first_half_avg) / first_half_avg) * 100
-
-        if change_pct > 2:
-            trend = "bullish"
-            strength = min(abs(change_pct) / 5, 1.0)  # 0-1 scale
-        elif change_pct < -2:
-            trend = "bearish"
-            strength = min(abs(change_pct) / 5, 1.0)
-        else:
-            trend = "sideways"
-            strength = 0.5
-
-        return {
-            "trend": trend,
-            "strength": round(strength, 2),
-            "change_pct": round(change_pct, 2),
-        }
-
-    def _find_support_resistance(self, bars: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """Find support and resistance levels."""
-        if len(bars) < 20:
-            return {}
-
-        highs = [bar["high"] for bar in bars[-20:]]
-        lows = [bar["low"] for bar in bars[-20:]]
-
-        resistance = max(highs)
-        support = min(lows)
-
-        current = bars[-1]["close"]
-
-        return {
-            "support": round(support, 2),
-            "resistance": round(resistance, 2),
-            "distance_to_support_pct": round(
-                ((current - support) / support) * 100, 2
+def record_quote(conn, settings, quote: Quote, observed_at, *, source="synthetic"):
+    _key(settings, quote.symbol, source)
+    if (
+        utc(quote.at) > utc(observed_at)
+        or not math.isfinite(quote.bid)
+        or not math.isfinite(quote.ask)
+        or not 0 < quote.bid <= quote.ask
+    ):
+        raise ValueError("invalid quote values or timestamp")
+    with conn:
+        conn.execute(
+            """INSERT INTO baseline_quote(symbol,source,feed,at,observed,bid,ask)
+                        VALUES(?,?,?,?,?,?,?)""",
+            (
+                quote.symbol,
+                source,
+                settings.feed,
+                _stamp(quote.at),
+                _stamp(observed_at),
+                float(quote.bid),
+                float(quote.ask),
             ),
-            "distance_to_resistance_pct": round(
-                ((resistance - current) / current) * 100, 2
-            ),
-        }
-
-    def _analyze_volume(self, bars: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """Analyze volume patterns."""
-        if len(bars) < 20:
-            return {"volume_trend": "unknown"}
-
-        volumes = [bar.get("volume", 0) for bar in bars]
-
-        avg_volume = sum(volumes[-20:]) / 20
-        recent_volume = volumes[-1]
-
-        volume_ratio = recent_volume / avg_volume if avg_volume > 0 else 1
-
-        if volume_ratio > 1.5:
-            volume_trend = "high"
-        elif volume_ratio < 0.5:
-            volume_trend = "low"
-        else:
-            volume_trend = "normal"
-
-        return {
-            "volume_trend": volume_trend,
-            "volume_ratio": round(volume_ratio, 2),
-            "avg_volume": round(avg_volume, 2),
-            "current_volume": round(recent_volume, 2),
-        }
-
-    def _analyze_price_action(self, bars: List[Dict[str, Any]]) -> Dict[str, Any]:
-        """Analyze recent price action."""
-        if len(bars) < 5:
-            return {}
-
-        recent_bars = bars[-5:]
-
-        # Check for higher highs / lower lows
-        highs = [bar["high"] for bar in recent_bars]
-        lows = [bar["low"] for bar in recent_bars]
-
-        higher_highs = all(highs[i] >= highs[i - 1] for i in range(1, len(highs)))
-        higher_lows = all(lows[i] >= lows[i - 1] for i in range(1, len(lows)))
-        lower_highs = all(highs[i] <= highs[i - 1] for i in range(1, len(highs)))
-        lower_lows = all(lows[i] <= lows[i - 1] for i in range(1, len(lows)))
-
-        if higher_highs and higher_lows:
-            pattern = "strong_uptrend"
-        elif lower_highs and lower_lows:
-            pattern = "strong_downtrend"
-        elif higher_lows and not lower_highs:
-            pattern = "bullish_consolidation"
-        elif lower_highs and not higher_lows:
-            pattern = "bearish_consolidation"
-        else:
-            pattern = "choppy"
-
-        return {"pattern": pattern, "bars_analyzed": len(recent_bars)}
+        )
 
 
-def get_market_data_provider() -> MarketDataProvider:
-    """Factory function to get market data provider."""
-    return MarketDataProvider()
+def _bar_rows(conn, key, start, end, as_of):
+    return conn.execute(
+        f"""
+        SELECT start,revision,open,high,low,close,volume FROM (
+          SELECT *, ROW_NUMBER() OVER (PARTITION BY start ORDER BY revision DESC) AS latest
+          FROM baseline_bar WHERE {_SCOPE} AND start BETWEEN ? AND ? AND observed<=?
+        ) WHERE latest=1 ORDER BY start
+        """,
+        (*key, _stamp(start), _stamp(end), _stamp(as_of)),
+    ).fetchall()
+
+
+def market_as_of(conn, settings, symbol, as_of, source="alpaca") -> MarketObservation:
+    key = _key(settings, symbol, source)
+    expected = completed_starts(as_of, settings.bar_minutes, settings.lookback_bars)
+    rows = _bar_rows(conn, key, expected[0], expected[-1], as_of)
+    bars = tuple(
+        Bar(
+            symbol=symbol,
+            start=datetime.fromisoformat(start),
+            open=opening,
+            high=high,
+            low=low,
+            close=close,
+            volume=int(volume),
+            revision=f"{source}:{revision}",
+        )
+        for start, revision, opening, high, low, close, volume in rows
+    )
+    quote_row = conn.execute(
+        """SELECT at,bid,ask FROM baseline_quote WHERE
+        symbol=? AND source=? AND feed=? AND observed<=? ORDER BY at DESC,id DESC LIMIT 1""",
+        (symbol, source, settings.feed, _stamp(as_of)),
+    ).fetchone()
+    quote = (
+        Quote(
+            symbol=symbol,
+            at=datetime.fromisoformat(quote_row[0]),
+            bid=quote_row[1],
+            ask=quote_row[2],
+        )
+        if quote_row
+        else None
+    )
+    attempt = conn.execute(
+        """SELECT status,reason FROM baseline_market_attempt WHERE
+        symbol=? AND source=? AND feed=? AND minutes=? AND observed<=?
+        ORDER BY observed DESC,id DESC LIMIT 1""",
+        (*key[:4], _stamp(as_of)),
+    ).fetchone()
+    problems = []
+    if attempt and attempt[0] != Status.OBSERVED.value:
+        problems.append((Status(attempt[0]), attempt[1]))
+    if quote is None:
+        problems.append((Status.UNAVAILABLE, "missing quote"))
+    elif (as_of - quote.at).total_seconds() > settings.max_quote_age_seconds:
+        problems.append((Status.STALE, "quote expired"))
+    if bars:
+        bar_age = as_of - bars[-1].start - timedelta(minutes=settings.bar_minutes)
+        if bar_age > timedelta(minutes=settings.max_bar_age_minutes):
+            problems.append((Status.STALE, "latest bar expired"))
+    if tuple(b.start for b in bars) != expected:
+        problems.append((Status.INSUFFICIENT, f"regular-session bars {len(bars)}/{len(expected)}"))
+    quality = Quality(
+        status=problems[0][0] if problems else Status.OBSERVED,
+        reasons=tuple(reason for _, reason in problems),
+    )
+    return MarketObservation(
+        symbol=symbol,
+        as_of=as_of,
+        bars=bars,
+        quote=quote,
+        source=source,
+        feed=settings.feed,
+        adjustment="raw",
+        quality=quality,
+    )
+
+
+def backfill_market(
+    conn, settings, symbol, start, end, provider, *, observed_at=None
+) -> IngestCounts:
+    now = observed_at or datetime.now(timezone.utc)
+    _check_window(start, end, now)
+    _key(settings, symbol, "alpaca")
+    bars = provider.bars(symbol, start, end, settings.bar_minutes, settings.feed)
+    return ingest_bars(
+        conn,
+        settings,
+        symbol,
+        start,
+        end,
+        observed_at or datetime.now(timezone.utc),
+        bars,
+        source="alpaca",
+    )
+
+
+def refresh_market(conn, settings, symbol, as_of, provider, *, clock=None) -> MarketObservation:
+    """Refresh a bounded warmup window, repairing old holes and overlapping the watermark."""
+    now = clock or (lambda: datetime.now(timezone.utc))
+    key = _key(settings, symbol, "alpaca")
+    expected = completed_starts(as_of, settings.bar_minutes, settings.lookback_bars)
+    watermark = conn.execute(
+        f"SELECT last_start FROM baseline_watermark WHERE {_SCOPE}", key
+    ).fetchone()
+    start = expected[0]
+    if watermark:
+        cached = {row[0] for row in _bar_rows(conn, key, start, expected[-1], as_of)}
+        missing = next((at for at in expected if _stamp(at) not in cached), expected[-1])
+        prior = [at for at in expected if _stamp(at) <= watermark[0]]
+        if prior:
+            overlap = prior[-settings.refresh_overlap_bars :][0]
+            start = min(missing, overlap)
+    status, reason = Status.OBSERVED, ""
+    try:
+        bars = provider.bars(symbol, start, as_of, settings.bar_minutes, settings.feed)
+        counts = ingest_bars(conn, settings, symbol, start, as_of, now(), bars, source="alpaca")
+        if counts.rejected:
+            status, reason = Status.INVALID, f"rejected {counts.rejected} market rows"
+        elif counts.inserted + counts.updated + counts.unchanged == 0:
+            status, reason = Status.UNAVAILABLE, "no completed regular-session bars in refresh"
+        quote = provider.quote(symbol, settings.feed)
+        if quote.symbol != symbol:
+            raise ValueError("quote symbol mismatch")
+        record_quote(conn, settings, quote, now(), source="alpaca")
+    except (ValueError, TypeError) as exc:
+        status, reason = Status.INVALID, f"invalid market response ({type(exc).__name__})"
+    except sqlite3.Error:
+        raise
+    except Exception as exc:
+        # Provider errors are recorded without retaining headers, credentials or response bodies.
+        status, reason = Status.UNAVAILABLE, f"market acquisition failed ({type(exc).__name__})"
+    observed = now()
+    with conn:
+        conn.execute(
+            """INSERT INTO baseline_market_attempt
+            (symbol,source,feed,minutes,observed,status,reason) VALUES(?,?,?,?,?,?,?)""",
+            (*key[:4], _stamp(observed), status.value, reason),
+        )
+    return market_as_of(conn, settings, symbol, observed)
